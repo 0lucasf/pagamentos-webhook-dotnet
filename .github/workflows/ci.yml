@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build
+        run: dotnet build PagamentosWebhook.sln --configuration Release
+      # A suíte usa o repositório em memória; PostgreSQL não é necessário na CI.
+      # xUnit v3 roda no próprio processo, por isso o comando é o run do projeto de testes.
+      - name: Testes
+        run: dotnet run --project tests/PagamentosWebhook.Tests --configuration Release

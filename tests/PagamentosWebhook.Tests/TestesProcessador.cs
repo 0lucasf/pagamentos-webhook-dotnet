@@ -1,0 +1,104 @@
+using PagamentosWebhook.Api;
+using Xunit;
+
+namespace PagamentosWebhook.Tests;
+
+public class TestesProcessador
+{
+    private static EventoPagamento Evento(string id = "evt_1") => new(
+        EventoId: id,
+        Tipo: TiposEvento.Aprovado,
+        PagamentoId: "pag_1",
+        ValorCentavos: 5000,
+        Moeda: "BRL",
+        OcorridoEm: DateTimeOffset.UtcNow,
+        Status: StatusEvento.Recebido,
+        Tentativas: 0,
+        Erro: null,
+        RecebidoEm: DateTimeOffset.UtcNow,
+        ProcessadoEm: null);
+
+    [Fact]
+    public async Task ProcessaEventoComSucesso()
+    {
+        var repositorio = new RepositorioMemoria();
+        await repositorio.TentarInserirAsync(Evento(), CancellationToken.None);
+        var processador = new ProcessadorEventos(
+            repositorio, (_, _) => Task.CompletedTask);
+
+        var concluido = await processador.ProcessarAsync("evt_1", CancellationToken.None);
+
+        Assert.True(concluido);
+        var salvo = await repositorio.ObterAsync("evt_1", CancellationToken.None);
+        Assert.Equal(StatusEvento.Processado, salvo!.Status);
+        Assert.NotNull(salvo.ProcessadoEm);
+    }
+
+    [Fact]
+    public async Task EventoJaProcessadoNaoProcessaDeNovo()
+    {
+        var repositorio = new RepositorioMemoria();
+        await repositorio.TentarInserirAsync(
+            Evento() with { Status = StatusEvento.Processado }, CancellationToken.None);
+        var chamadas = 0;
+        var processador = new ProcessadorEventos(repositorio, (_, _) =>
+        {
+            chamadas++;
+            return Task.CompletedTask;
+        });
+
+        await processador.ProcessarAsync("evt_1", CancellationToken.None);
+
+        Assert.Equal(0, chamadas);
+    }
+
+    [Fact]
+    public async Task FalhaRegistraTentativaEPedeNovaTentativa()
+    {
+        var repositorio = new RepositorioMemoria();
+        await repositorio.TentarInserirAsync(Evento(), CancellationToken.None);
+        var processador = new ProcessadorEventos(
+            repositorio,
+            (_, _) => throw new InvalidOperationException("banco fora do ar"),
+            maximoTentativas: 3);
+
+        var concluido = await processador.ProcessarAsync("evt_1", CancellationToken.None);
+
+        Assert.False(concluido);
+        var salvo = await repositorio.ObterAsync("evt_1", CancellationToken.None);
+        Assert.Equal(1, salvo!.Tentativas);
+        Assert.Equal(StatusEvento.Recebido, salvo.Status);
+        Assert.Contains("banco fora do ar", salvo.Erro);
+    }
+
+    [Fact]
+    public async Task FalhaNaUltimaTentativaMarcaComoFalhou()
+    {
+        var repositorio = new RepositorioMemoria();
+        await repositorio.TentarInserirAsync(
+            Evento() with { Tentativas = 2 }, CancellationToken.None);
+        var processador = new ProcessadorEventos(
+            repositorio,
+            (_, _) => throw new InvalidOperationException("erro permanente"),
+            maximoTentativas: 3);
+
+        var concluido = await processador.ProcessarAsync("evt_1", CancellationToken.None);
+
+        Assert.True(concluido);
+        var salvo = await repositorio.ObterAsync("evt_1", CancellationToken.None);
+        Assert.Equal(StatusEvento.Falhou, salvo!.Status);
+        Assert.Equal(3, salvo.Tentativas);
+    }
+
+    [Fact]
+    public async Task InsercaoDuplicadaEhRecusada()
+    {
+        var repositorio = new RepositorioMemoria();
+
+        var primeira = await repositorio.TentarInserirAsync(Evento(), CancellationToken.None);
+        var segunda = await repositorio.TentarInserirAsync(Evento(), CancellationToken.None);
+
+        Assert.True(primeira);
+        Assert.False(segunda);
+    }
+}
