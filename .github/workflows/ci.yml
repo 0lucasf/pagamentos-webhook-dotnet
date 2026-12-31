@@ -8,6 +8,25 @@ on:
 jobs:
   build-test:
     runs-on: ubuntu-latest
+    services:
+      # PostgreSQL real para os testes de Npgsql (precisão de data,
+      # reivindicação concorrente, locação, migração). Credenciais
+      # descartáveis, só deste job.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: pagamentos_test
+          POSTGRES_USER: pagamentos
+          POSTGRES_PASSWORD: pagamentos-test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pagamentos -d pagamentos_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_POSTGRES_CONNECTION: "Host=localhost;Port=5432;Database=pagamentos_test;Username=pagamentos;Password=pagamentos-test"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -15,7 +34,8 @@ jobs:
           dotnet-version: '8.0.x'
       - name: Build
         run: dotnet build PagamentosWebhook.sln --configuration Release
-      # A suíte usa o repositório em memória; PostgreSQL não é necessário na CI.
       # xUnit v3 roda no próprio processo, por isso o comando é o run do projeto de testes.
+      # Com TEST_POSTGRES_CONNECTION definida, os testes de PostgreSQL
+      # real rodam junto (sem ela, eles são pulados explicitamente).
       - name: Testes
         run: dotnet run --project tests/PagamentosWebhook.Tests --configuration Release

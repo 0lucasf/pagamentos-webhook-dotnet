@@ -37,6 +37,10 @@ public static class Validacao
 
         if (payload.OcorridoEm is null)
             erros.Add("ocorridoEm é obrigatório.");
+        else if (payload.OcorridoEm.Value.Year is < 2000 or > 2100)
+            // Janela de sanidade: fora dela é payload quebrado, e datas
+            // extremas com fuso podem estourar a conversão para UTC.
+            erros.Add("ocorridoEm fora do intervalo aceito (2000 a 2100).");
 
         return erros;
     }

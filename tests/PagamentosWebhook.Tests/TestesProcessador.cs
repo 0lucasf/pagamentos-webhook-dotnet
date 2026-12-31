@@ -114,17 +114,20 @@ public class TestesProcessador
     }
 
     [Fact]
-    public async Task EventoInterrompidoEmProcessandoVoltaParaFila()
+    public async Task EventoInterrompidoComLocacaoExpiradaVoltaParaFila()
     {
-        // Simula queda no meio do processamento: na subida, o evento em
-        // "processando" é reaberto e pode ser reivindicado de novo.
+        // Simula queda no meio do processamento: o evento ficou em
+        // "processando" e a locação da instância que caiu expirou,
+        // então outra instância pode reivindicá-lo.
         var repositorio = new RepositorioMemoria();
         await repositorio.TentarInserirAsync(
-            Evento() with { Status = StatusEvento.Processando }, CancellationToken.None);
+            Evento() with
+            {
+                Status = StatusEvento.Processando,
+                ReivindicadoPor = "instancia-que-caiu",
+                ReivindicadoAte = DateTimeOffset.UtcNow.AddSeconds(-1),
+            }, CancellationToken.None);
 
-        var reabertos = await repositorio.ReabrirInterrompidosAsync(CancellationToken.None);
-
-        Assert.Equal(1, reabertos);
         var chamadas = 0;
         var processador = new ProcessadorEventos(repositorio, (_, _) =>
         {
@@ -133,6 +136,39 @@ public class TestesProcessador
         });
         Assert.True(await processador.ProcessarAsync("evt_1", CancellationToken.None));
         Assert.Equal(1, chamadas);
+        var salvo = await repositorio.ObterAsync("evt_1", CancellationToken.None);
+        Assert.Equal(StatusEvento.Processado, salvo!.Status);
+    }
+
+    [Fact]
+    public async Task EventoComLocacaoValidaDeOutraInstanciaNaoEhRoubado()
+    {
+        // O defeito antigo: uma instância recém-subida reabria TODOS os
+        // eventos em "processando", inclusive os de outra instância
+        // viva, duplicando a conciliação. Com locação válida, a outra
+        // instância não toca no evento.
+        var repositorio = new RepositorioMemoria();
+        await repositorio.TentarInserirAsync(
+            Evento() with
+            {
+                Status = StatusEvento.Processando,
+                ReivindicadoPor = "outra-instancia-viva",
+                ReivindicadoAte = DateTimeOffset.UtcNow.AddMinutes(5),
+            }, CancellationToken.None);
+
+        var chamadas = 0;
+        var recemSubida = new ProcessadorEventos(repositorio, (_, _) =>
+        {
+            chamadas++;
+            return Task.CompletedTask;
+        });
+        Assert.True(await recemSubida.ProcessarAsync("evt_1", CancellationToken.None));
+
+        Assert.Equal(0, chamadas);
+        var salvo = await repositorio.ObterAsync("evt_1", CancellationToken.None);
+        Assert.Equal(StatusEvento.Processando, salvo!.Status);
+        Assert.Equal("outra-instancia-viva", salvo.ReivindicadoPor);
+        Assert.Empty(await repositorio.ListarDevidosAsync(10, CancellationToken.None));
     }
 
     [Fact]

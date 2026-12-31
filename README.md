@@ -2,28 +2,76 @@
 
 API em C#/.NET 8 que recebe webhooks de pagamento, guarda cada evento no
 PostgreSQL e processa em segundo plano, sem processar o mesmo evento
-duas vezes.
+duas vezes — inclusive com várias instâncias rodando ao mesmo tempo e
+com reinicializações no meio do caminho.
 
 Provedores de pagamento reenviam o mesmo webhook quando não recebem
 resposta a tempo. Por isso o `eventoId` é a chave primária da tabela:
 se o mesmo evento chegar de novo, a API responde que é duplicado e
-não enfileira outra vez. Se o mesmo `eventoId` chegar com conteúdo
+não processa outra vez. Se o mesmo `eventoId` chegar com conteúdo
 divergente (por exemplo, valor alterado), a resposta é `409` com os
-campos divergentes, e o evento original fica intacto.
+campos divergentes, e o evento original fica intacto. O mesmo instante
+vindo com outro fuso horário, ou com fração de segundo além da
+precisão do banco, é replay idempotente — não conflito: as datas são
+normalizadas para UTC com precisão de microssegundo (a do
+`TIMESTAMPTZ`) na entrada.
 
 ## Como funciona
 
-1. `POST /webhooks/pagamentos` valida o payload e grava o evento com
-   status `recebido`. Responde `202` na hora, sem esperar o processamento.
-2. Um serviço em segundo plano tira o evento da fila e o reivindica
-   com uma transição atômica de `recebido` para `processando` (só um
-   processador vence, mesmo com dois simultâneos), faz a conciliação e
-   marca `processado`.
-3. Se a conciliação falhar, a tentativa é registrada e o evento volta
-   para a fila. Depois de 3 tentativas, o status vira `falhou`.
-4. Se a API reiniciar, os eventos que ficaram `recebido` ou
-   `processando` no banco são reenfileirados na subida.
-5. `GET /webhooks/pagamentos/{eventoId}` mostra o estado do evento.
+A tabela de eventos é também a fila durável (padrão inbox): o evento
+só é aceito (`202`) depois de gravado. A fila em memória de cada
+processo é só um acelerador; a recuperação não depende dela.
+
+1. `POST /webhooks/pagamentos` valida o payload, normaliza a data e
+   grava o evento com status `recebido`. Responde `202` na hora.
+2. Um serviço em segundo plano varre o banco a cada 2 segundos atrás
+   de eventos devidos e os enfileira neste processo. A varredura é a
+   recuperação durável: cobre reinício, evento gravado mas não
+   enfileirado (queda entre gravar e enfileirar), nova tentativa
+   vencida e locação expirada de outra instância.
+3. Para processar, a instância reivindica o evento com uma locação
+   (lease): transição atômica para `processando` com dono e
+   expiração, usando o relógio do banco. Só uma instância vence.
+   Uma instância recém-subida **não** reabre evento com locação
+   válida de outra — só assume depois que a locação expira (queda ou
+   trava da dona). Durante a conciliação, um heartbeat renova a
+   locação; se a posse for perdida, a conciliação é cancelada.
+4. Concluir ou registrar falha exige ser o dono da locação
+   (fencing): uma instância antiga que acorda tarde não sobrescreve
+   o resultado de quem assumiu o evento.
+5. Se a conciliação falhar, a tentativa é registrada e a próxima fica
+   agendada no banco (`proxima_tentativa_em`, backoff exponencial de
+   2 s até 60 s). Depois de 3 tentativas, o status vira `falhou`.
+   O backoff gravado sobrevive a reinício e vale para todas as
+   instâncias.
+6. Desligamento gracioso no meio do processamento devolve o evento
+   para `recebido` na hora; queda dura é coberta pela expiração da
+   locação (30 s, renovada pelo heartbeat).
+7. `GET /webhooks/pagamentos/{eventoId}` mostra o estado do evento,
+   incluindo dono/expiração da locação e próxima tentativa.
+
+Não há uma tabela de outbox separada porque não há um segundo sistema
+para alimentar: o próprio evento gravado é o trabalho pendente, e a
+varredura com locação é o mecanismo de entrega. Um outbox faria
+sentido se o efeito fosse publicar numa fila externa a partir de uma
+transação de negócio maior.
+
+## Conciliação simulada × real
+
+A conciliação deste projeto é **simulada**: ela não atualiza pedido
+nenhum, não credita saldo e não chama provedor externo. O "efeito" é
+uma linha na tabela `efeitos_conciliacao`, chaveada pelo `eventoId`.
+É esse ledger que torna a repetição segura: se o processo cair depois
+do efeito e antes de marcar `processado`, a nova tentativa encontra o
+efeito já registrado e não duplica.
+
+Numa integração real, o efeito externo precisaria da mesma disciplina
+de idempotência: usar o `eventoId` como chave de idempotência no
+sistema de destino, ou gravar efeito e evento na mesma transação do
+mesmo banco. Locação + fencing impedem duas instâncias de concluírem
+o mesmo evento, mas nenhum lease, sozinho, torna um efeito externo
+exactly-once — a conciliação pode ser chamada mais de uma vez para o
+mesmo evento e precisa tolerar isso.
 
 ## Rodando
 
@@ -32,30 +80,37 @@ Pré-requisitos: .NET 8 SDK e PostgreSQL (ou Docker para o banco).
 ```bash
 docker compose up -d
 
-export ConnectionStrings__Pagamentos="Host=localhost;Port=5432;Database=pagamentos;Username=pagamentos;Password=pagamentos"
+export ConnectionStrings__Pagamentos="Host=localhost;Port=5432;Database=pagamentos;Username=pagamentos;Password=<senha-do-compose>"
+export WEBHOOK_SECRET="<um-segredo-com-16-ou-mais-caracteres>"
 dotnet run --project src/PagamentosWebhook.Api
 ```
 
-A tabela é criada na subida da API (o schema também está em
-`db/schema.sql`).
+As tabelas são criadas/migradas na subida da API (o schema também está
+em `db/schema.sql`, e aplicar de novo é seguro). Se o banco estiver
+inacessível na subida, a API não sobe, em vez de aceitar webhook que
+não consegue gravar.
 
-Sem a connection string, a API usa um repositório em memória — serve
-para testar rápido, mas os eventos somem ao reiniciar.
+### Produção: fail-fast
 
-### Segredo do webhook (opcional)
+Com `ASPNETCORE_ENVIRONMENT=Production`, a API **não sobe** sem:
 
-Definindo `WEBHOOK_SECRET`, a API exige o header `X-Webhook-Secret`
-com o mesmo valor nas chamadas de webhook:
+- `ConnectionStrings__Pagamentos` (persistência durável; o
+  repositório em memória é só para desenvolvimento/testes e perde os
+  eventos ao reiniciar), e
+- `WEBHOOK_SECRET` com pelo menos 16 caracteres. Com o segredo
+  definido, os endpoints de webhook exigem o header
+  `X-Webhook-Secret` com o mesmo valor (comparação em tempo
+  constante).
 
-```bash
-export WEBHOOK_SECRET="um-segredo-qualquer"
-```
+Fora de produção, rodar sem banco e/ou sem segredo é permitido para
+testar rápido, mas a API registra um aviso bem visível nos dois casos.
 
 ## Exemplo
 
 ```bash
 curl -X POST http://localhost:5000/webhooks/pagamentos \
   -H 'Content-Type: application/json' \
+  -H 'X-Webhook-Secret: <seu-segredo>' \
   -d '{
     "eventoId": "evt_123",
     "tipo": "pagamento.aprovado",
@@ -69,47 +124,77 @@ curl -X POST http://localhost:5000/webhooks/pagamentos \
 # Reenviando o mesmo evento:
 # 200 {"eventoId":"evt_123","duplicado":true,"status":"processado"}
 
-curl http://localhost:5000/webhooks/pagamentos/evt_123
+curl -H 'X-Webhook-Secret: <seu-segredo>' \
+  http://localhost:5000/webhooks/pagamentos/evt_123
 ```
 
 Tipos aceitos: `pagamento.aprovado`, `pagamento.recusado` e
 `pagamento.estornado`. Payload inválido retorna `400` com a lista de
-erros.
+erros. `ocorridoEm` precisa estar entre 2000 e 2100 (janela de
+sanidade).
 
 ## Testes
 
 ```bash
 dotnet run --project tests/PagamentosWebhook.Tests
+
+# Com PostgreSQL real (os 7 testes de banco rodam junto; sem a
+# variável, eles são pulados explicitamente, nunca fingem rodar):
+TEST_POSTGRES_CONNECTION="Host=localhost;Port=5432;Database=pagamentos_test;Username=pagamentos;Password=<senha>" \
+  dotnet run --project tests/PagamentosWebhook.Tests
 ```
 
-23 testes: validação do payload, processamento com sucesso, falha com
-nova tentativa, falha definitiva, inserção duplicada, conflito de
-payload divergente (`409`), dois processadores simultâneos conciliando
-uma vez só, reabertura de evento interrompido e a API inteira (aceite,
-idempotência, `400`, `404`, segredo e consulta de status).
-Os testes usam o repositório em memória; o caminho com PostgreSQL foi
-verificado manualmente contra um PostgreSQL 16 local.
+48 testes: validação do payload, API inteira (aceite, idempotência,
+`409` de payload divergente, replay do mesmo instante com outro fuso,
+`400`, `404`, segredo), processamento com sucesso/falha/backoff,
+8 instâncias simultâneas conciliando uma vez só, locação válida não
+roubada por instância recém-subida, heartbeat em conciliação longa,
+fencing do dono antigo, interrupção liberando o evento, queda dura
+recuperando após a locação expirar, falha de comunicação ao marcar
+processado reprocessando sem duplicar o efeito, varredura recuperando
+evento gravado sem enfileirar e sobrevivendo a banco fora do ar,
+fail-fast de produção, e — contra PostgreSQL 16 real, também na CI —
+precisão de data do `TIMESTAMPTZ`, reivindicação concorrente entre
+conexões, locação/backoff/efeito idempotente no banco e migração de
+tabela antiga sem as colunas de locação.
 
 ## Estrutura
 
-- `src/PagamentosWebhook.Api/Program.cs` — endpoints e configuração
+- `src/PagamentosWebhook.Api/Program.cs` — endpoints, fail-fast de
+  produção e a conciliação simulada (ledger de efeitos)
 - `src/PagamentosWebhook.Api/Validacao.cs` — regras do payload
+- `src/PagamentosWebhook.Api/Modelos.cs` — modelos e normalização de
+  datas UTC/microssegundo
 - `src/PagamentosWebhook.Api/Repositorio.cs` — PostgreSQL (SQL
-  parametrizado) e implementação em memória para testes
-- `src/PagamentosWebhook.Api/Processamento.cs` — fila, processador com
-  tentativas e serviço em segundo plano
-- `tests/PagamentosWebhook.Tests/` — testes xUnit
+  parametrizado, locação/fencing/backoff) e implementação em memória
+  para testes, com a mesma semântica
+- `src/PagamentosWebhook.Api/Processamento.cs` — fila aceleradora,
+  processador com locação/heartbeat e varredura de recuperação
+- `tests/PagamentosWebhook.Tests/` — testes xUnit (memória, API e
+  PostgreSQL real)
+- `db/schema.sql` — schema aplicável manualmente (idempotente)
 
-## Limitações
+## Limitações honestas
 
-- A fila é em memória (`Channel`): a recuperação após reinício depende
-  dos eventos pendentes gravados no banco. Num sistema maior, o passo
-  seguinte seria uma fila externa (RabbitMQ, Kafka) ou uma tabela de
-  outbox.
-- A conciliação é simulada: confere o evento e registra o resultado.
-  Num sistema real, ela atualizaria o pedido/pagamento da loja.
-- A reivindicação atômica impede dois processadores de conciliar o
-  mesmo evento, mas a fila continua em memória num único processo:
-  com várias instâncias, o passo seguinte seria uma fila externa ou
-  outbox, e a reabertura de eventos interrompidos na subida pressupõe
-  uma instância só (outra instância poderia estar processando).
+- A conciliação é simulada (ver acima). Sem um destino real com chave
+  de idempotência, não existe exactly-once de efeito externo — o que
+  existe é: evento nunca se perde, nunca é concluído por duas
+  instâncias, e o efeito registrado é único por evento.
+- A autenticação é um segredo compartilhado em header, não a
+  assinatura HMAC que provedores reais usam. Para um provedor de
+  verdade, o passo seguinte é validar a assinatura do corpo bruto.
+- A varredura a cada 2 segundos põe um teto de latência na
+  recuperação e nas novas tentativas (o caminho normal, enfileirado
+  na chegada, não espera a varredura). Num volume muito maior, o
+  passo seguinte seria `LISTEN/NOTIFY` ou uma fila externa.
+- Evento em `falhou` (3 tentativas) precisa de intervenção manual:
+  não há tela nem endpoint de reprocessamento/DLQ.
+- Linhas antigas em `processando` sem locação (de antes desta
+  versão) são tratadas como interrompidas e podem ser assumidas na
+  subida. Num deploy com instâncias da versão antiga ainda rodando,
+  pare as antigas antes de subir as novas.
+- A locação usa o relógio do banco, então dessincronia entre
+  instâncias não quebra a posse; mas uma pausa longa do processo
+  (GC, suspensão da máquina) além da locação faz outra instância
+  assumir — o fencing e o efeito idempotente são a proteção, não a
+  locação sozinha.
