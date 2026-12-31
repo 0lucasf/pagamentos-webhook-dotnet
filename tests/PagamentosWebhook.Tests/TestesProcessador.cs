@@ -91,6 +91,51 @@ public class TestesProcessador
     }
 
     [Fact]
+    public async Task DoisProcessadoresSimultaneosConciliamUmaVezSo()
+    {
+        var repositorio = new RepositorioMemoria();
+        await repositorio.TentarInserirAsync(Evento(), CancellationToken.None);
+        var chamadas = 0;
+        async Task Conciliar(EventoPagamento _, CancellationToken ct)
+        {
+            Interlocked.Increment(ref chamadas);
+            await Task.Delay(100, ct); // janela para o segundo processador entrar
+        }
+        var primeiro = new ProcessadorEventos(repositorio, Conciliar);
+        var segundo = new ProcessadorEventos(repositorio, Conciliar);
+
+        await Task.WhenAll(
+            primeiro.ProcessarAsync("evt_1", CancellationToken.None),
+            segundo.ProcessarAsync("evt_1", CancellationToken.None));
+
+        Assert.Equal(1, chamadas);
+        var salvo = await repositorio.ObterAsync("evt_1", CancellationToken.None);
+        Assert.Equal(StatusEvento.Processado, salvo!.Status);
+    }
+
+    [Fact]
+    public async Task EventoInterrompidoEmProcessandoVoltaParaFila()
+    {
+        // Simula queda no meio do processamento: na subida, o evento em
+        // "processando" é reaberto e pode ser reivindicado de novo.
+        var repositorio = new RepositorioMemoria();
+        await repositorio.TentarInserirAsync(
+            Evento() with { Status = StatusEvento.Processando }, CancellationToken.None);
+
+        var reabertos = await repositorio.ReabrirInterrompidosAsync(CancellationToken.None);
+
+        Assert.Equal(1, reabertos);
+        var chamadas = 0;
+        var processador = new ProcessadorEventos(repositorio, (_, _) =>
+        {
+            chamadas++;
+            return Task.CompletedTask;
+        });
+        Assert.True(await processador.ProcessarAsync("evt_1", CancellationToken.None));
+        Assert.Equal(1, chamadas);
+    }
+
+    [Fact]
     public async Task InsercaoDuplicadaEhRecusada()
     {
         var repositorio = new RepositorioMemoria();

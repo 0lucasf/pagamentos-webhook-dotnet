@@ -16,7 +16,20 @@ public interface IRepositorioEventos
     /// <summary>Eventos ainda não concluídos, para reenfileirar após reinício.</summary>
     Task<IReadOnlyList<string>> ListarPendentesAsync(CancellationToken ct);
 
-    Task MarcarProcessandoAsync(string eventoId, CancellationToken ct);
+    /// <summary>
+    /// Reivindica o evento para processamento: transição atômica de
+    /// "recebido" para "processando". Só um chamador vence; os demais
+    /// recebem false e não devem conciliar o evento de novo.
+    /// </summary>
+    Task<bool> TentarReivindicarAsync(string eventoId, CancellationToken ct);
+
+    /// <summary>
+    /// Devolve para "recebido" os eventos presos em "processando"
+    /// (queda no meio do processamento). Chamado na subida, antes de
+    /// reenfileirar os pendentes. Retorna quantos foram reabertos.
+    /// </summary>
+    Task<int> ReabrirInterrompidosAsync(CancellationToken ct);
+
     Task MarcarProcessadoAsync(string eventoId, CancellationToken ct);
     Task RegistrarFalhaAsync(string eventoId, string erro, bool definitiva, CancellationToken ct);
 }
@@ -115,10 +128,40 @@ public sealed class RepositorioPostgres(string connectionString) : IRepositorioE
         return pendentes;
     }
 
-    public Task MarcarProcessandoAsync(string eventoId, CancellationToken ct) =>
-        AtualizarAsync(
-            "UPDATE eventos_pagamento SET status = @status WHERE evento_id = @evento_id",
-            eventoId, StatusEvento.Processando, ct);
+    public async Task<bool> TentarReivindicarAsync(string eventoId, CancellationToken ct)
+    {
+        await using var conexao = new NpgsqlConnection(connectionString);
+        await conexao.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand(
+            """
+            UPDATE eventos_pagamento
+            SET status = @processando
+            WHERE evento_id = @evento_id AND status = @recebido
+            """, conexao);
+        cmd.Parameters.AddWithValue("processando", StatusEvento.Processando);
+        cmd.Parameters.AddWithValue("recebido", StatusEvento.Recebido);
+        cmd.Parameters.AddWithValue("evento_id", eventoId);
+
+        // UPDATE condicional em uma única instrução: mesmo com dois
+        // processadores simultâneos, só um altera a linha (1); o outro
+        // encontra o status já mudado e altera nenhuma (0).
+        return await cmd.ExecuteNonQueryAsync(ct) == 1;
+    }
+
+    public async Task<int> ReabrirInterrompidosAsync(CancellationToken ct)
+    {
+        await using var conexao = new NpgsqlConnection(connectionString);
+        await conexao.OpenAsync(ct);
+        await using var cmd = new NpgsqlCommand(
+            """
+            UPDATE eventos_pagamento
+            SET status = @recebido
+            WHERE status = @processando
+            """, conexao);
+        cmd.Parameters.AddWithValue("recebido", StatusEvento.Recebido);
+        cmd.Parameters.AddWithValue("processando", StatusEvento.Processando);
+        return await cmd.ExecuteNonQueryAsync(ct);
+    }
 
     public async Task MarcarProcessadoAsync(string eventoId, CancellationToken ct)
     {
@@ -152,17 +195,6 @@ public sealed class RepositorioPostgres(string connectionString) : IRepositorioE
         cmd.Parameters.AddWithValue("erro", erro);
         cmd.Parameters.AddWithValue("status",
             definitiva ? StatusEvento.Falhou : StatusEvento.Recebido);
-        cmd.Parameters.AddWithValue("evento_id", eventoId);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
-
-    private async Task AtualizarAsync(
-        string sql, string eventoId, string status, CancellationToken ct)
-    {
-        await using var conexao = new NpgsqlConnection(connectionString);
-        await conexao.OpenAsync(ct);
-        await using var cmd = new NpgsqlCommand(sql, conexao);
-        cmd.Parameters.AddWithValue("status", status);
         cmd.Parameters.AddWithValue("evento_id", eventoId);
         await cmd.ExecuteNonQueryAsync(ct);
     }
@@ -204,10 +236,32 @@ public sealed class RepositorioMemoria : IRepositorioEventos
             .Select(e => e.EventoId)
             .ToList());
 
-    public Task MarcarProcessandoAsync(string eventoId, CancellationToken ct)
+    public Task<bool> TentarReivindicarAsync(string eventoId, CancellationToken ct)
     {
-        Atualizar(eventoId, e => e with { Status = StatusEvento.Processando });
-        return Task.CompletedTask;
+        // TryUpdate compara com o valor lido: se outro processador já
+        // reivindicou, a comparação falha e este chamador perde a corrida.
+        while (_eventos.TryGetValue(eventoId, out var atual))
+        {
+            if (atual.Status != StatusEvento.Recebido)
+                return Task.FromResult(false);
+            if (_eventos.TryUpdate(
+                    eventoId, atual with { Status = StatusEvento.Processando }, atual))
+                return Task.FromResult(true);
+        }
+        return Task.FromResult(false);
+    }
+
+    public Task<int> ReabrirInterrompidosAsync(CancellationToken ct)
+    {
+        var reabertos = 0;
+        foreach (var (eventoId, atual) in _eventos)
+        {
+            if (atual.Status == StatusEvento.Processando &&
+                _eventos.TryUpdate(
+                    eventoId, atual with { Status = StatusEvento.Recebido }, atual))
+                reabertos++;
+        }
+        return Task.FromResult(reabertos);
     }
 
     public Task MarcarProcessadoAsync(string eventoId, CancellationToken ct)
@@ -235,7 +289,10 @@ public sealed class RepositorioMemoria : IRepositorioEventos
 
     private void Atualizar(string eventoId, Func<EventoPagamento, EventoPagamento> mudanca)
     {
-        if (_eventos.TryGetValue(eventoId, out var atual))
-            _eventos[eventoId] = mudanca(atual);
+        while (_eventos.TryGetValue(eventoId, out var atual))
+        {
+            if (_eventos.TryUpdate(eventoId, mudanca(atual), atual))
+                return;
+        }
     }
 }

@@ -31,7 +31,10 @@ public sealed class ProcessadorEventos(
         if (evento is null || evento.Status == StatusEvento.Processado)
             return true; // nada a fazer: já concluído ou removido
 
-        await repositorio.MarcarProcessandoAsync(eventoId, ct);
+        // Reivindicação atômica: com dois processadores simultâneos, só
+        // um concilia; o outro desiste sem repetir o efeito financeiro.
+        if (!await repositorio.TentarReivindicarAsync(eventoId, ct))
+            return true;
         try
         {
             await conciliar(evento, ct);
@@ -62,6 +65,9 @@ public sealed class ServicoProcessamento(
     {
         try
         {
+            // Evento preso em "processando" é queda no meio do caminho:
+            // reabre para "recebido" para poder ser reivindicado de novo.
+            await repositorio.ReabrirInterrompidosAsync(stoppingToken);
             var pendentes = await repositorio.ListarPendentesAsync(stoppingToken);
             foreach (var eventoId in pendentes)
                 await fila.EnfileirarAsync(eventoId, stoppingToken);

@@ -64,6 +64,41 @@ public class TestesApi : IClassFixture<WebApplicationFactory<Program>>
     }
 
     [Fact]
+    public async Task MesmoEventoComValorDiferenteRetorna409()
+    {
+        var primeira = await _cliente.PostAsJsonAsync(
+            "/webhooks/pagamentos", Payload("evt_api_conflito"), TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.Accepted, primeira.StatusCode);
+
+        // Mesmo eventoId, valor divergente: não é replay idempotente,
+        // é conflito e precisa ser sinalizado sem sobrescrever o original.
+        var divergente = await _cliente.PostAsJsonAsync("/webhooks/pagamentos", new
+        {
+            eventoId = "evt_api_conflito",
+            tipo = "pagamento.aprovado",
+            pagamentoId = "pag_789",
+            valorCentavos = 99999,
+            moeda = "BRL",
+            ocorridoEm = "2026-12-30T12:00:00Z",
+        }, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.Conflict, divergente.StatusCode);
+
+        using var json = JsonDocument.Parse(
+            await divergente.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.True(json.RootElement.GetProperty("conflito").GetBoolean());
+        Assert.Contains(
+            "valorCentavos",
+            json.RootElement.GetProperty("camposDivergentes")
+                .EnumerateArray().Select(c => c.GetString()));
+
+        var consulta = await _cliente.GetAsync(
+            "/webhooks/pagamentos/evt_api_conflito", TestContext.Current.CancellationToken);
+        using var salvo = JsonDocument.Parse(
+            await consulta.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(25990, salvo.RootElement.GetProperty("valorCentavos").GetInt64());
+    }
+
+    [Fact]
     public async Task PayloadInvalidoRetorna400ComErros()
     {
         var resposta = await _cliente.PostAsJsonAsync("/webhooks/pagamentos", new

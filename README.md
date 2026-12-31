@@ -7,14 +7,18 @@ duas vezes.
 Provedores de pagamento reenviam o mesmo webhook quando não recebem
 resposta a tempo. Por isso o `eventoId` é a chave primária da tabela:
 se o mesmo evento chegar de novo, a API responde que é duplicado e
-não enfileira outra vez.
+não enfileira outra vez. Se o mesmo `eventoId` chegar com conteúdo
+divergente (por exemplo, valor alterado), a resposta é `409` com os
+campos divergentes, e o evento original fica intacto.
 
 ## Como funciona
 
 1. `POST /webhooks/pagamentos` valida o payload e grava o evento com
    status `recebido`. Responde `202` na hora, sem esperar o processamento.
-2. Um serviço em segundo plano tira o evento da fila, marca
-   `processando`, faz a conciliação e marca `processado`.
+2. Um serviço em segundo plano tira o evento da fila e o reivindica
+   com uma transição atômica de `recebido` para `processando` (só um
+   processador vence, mesmo com dois simultâneos), faz a conciliação e
+   marca `processado`.
 3. Se a conciliação falhar, a tentativa é registrada e o evento volta
    para a fila. Depois de 3 tentativas, o status vira `falhou`.
 4. Se a API reiniciar, os eventos que ficaram `recebido` ou
@@ -78,9 +82,11 @@ erros.
 dotnet run --project tests/PagamentosWebhook.Tests
 ```
 
-20 testes: validação do payload, processamento com sucesso, falha com
-nova tentativa, falha definitiva, inserção duplicada e a API inteira
-(aceite, idempotência, `400`, `404`, segredo e consulta de status).
+23 testes: validação do payload, processamento com sucesso, falha com
+nova tentativa, falha definitiva, inserção duplicada, conflito de
+payload divergente (`409`), dois processadores simultâneos conciliando
+uma vez só, reabertura de evento interrompido e a API inteira (aceite,
+idempotência, `400`, `404`, segredo e consulta de status).
 Os testes usam o repositório em memória; o caminho com PostgreSQL foi
 verificado manualmente contra um PostgreSQL 16 local.
 
@@ -102,6 +108,8 @@ verificado manualmente contra um PostgreSQL 16 local.
   outbox.
 - A conciliação é simulada: confere o evento e registra o resultado.
   Num sistema real, ela atualizaria o pedido/pagamento da loja.
-- Um único processo consome a fila. Com várias instâncias da API, seria
-  preciso travar o evento ao processar (por exemplo, `SELECT ... FOR
-  UPDATE SKIP LOCKED`).
+- A reivindicação atômica impede dois processadores de conciliar o
+  mesmo evento, mas a fila continua em memória num único processo:
+  com várias instâncias, o passo seguinte seria uma fila externa ou
+  outbox, e a reabertura de eventos interrompidos na subida pressupõe
+  uma instância só (outra instância poderia estar processando).

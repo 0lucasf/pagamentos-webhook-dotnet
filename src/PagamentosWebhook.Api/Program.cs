@@ -67,9 +67,25 @@ app.MapPost("/webhooks/pagamentos", async (
     var inserido = await repositorio.TentarInserirAsync(evento, ct);
     if (!inserido)
     {
-        // Mesmo eventoId de novo: idempotência. Não processa outra vez,
-        // só devolve o estado atual do evento já conhecido.
+        // Mesmo eventoId de novo. Replay idêntico é idempotência: devolve
+        // o estado atual sem processar outra vez. Conteúdo divergente
+        // (ex.: valor alterado) é conflito: sinaliza com 409 e mantém o
+        // evento original intacto, em vez de fingir que é o mesmo evento.
         var existente = await repositorio.ObterAsync(evento.EventoId, ct);
+        var divergentes = existente is null
+            ? []
+            : CamposDivergentes(existente, evento);
+        if (divergentes.Count > 0)
+        {
+            return Results.Conflict(new
+            {
+                eventoId = evento.EventoId,
+                duplicado = true,
+                conflito = true,
+                status = existente!.Status,
+                camposDivergentes = divergentes,
+            });
+        }
         return Results.Ok(new
         {
             eventoId = evento.EventoId,
@@ -108,6 +124,18 @@ static async Task ConciliarAsync(EventoPagamento evento, CancellationToken ct)
     await Task.Delay(50, ct); // simula o trabalho de conciliação
     if (evento.ValorCentavos <= 0)
         throw new InvalidOperationException("Valor do evento inválido para conciliação.");
+}
+
+// Campos do payload que precisam ser iguais num replay do mesmo eventoId.
+static List<string> CamposDivergentes(EventoPagamento existente, EventoPagamento novo)
+{
+    var divergentes = new List<string>();
+    if (existente.Tipo != novo.Tipo) divergentes.Add("tipo");
+    if (existente.PagamentoId != novo.PagamentoId) divergentes.Add("pagamentoId");
+    if (existente.ValorCentavos != novo.ValorCentavos) divergentes.Add("valorCentavos");
+    if (existente.Moeda != novo.Moeda) divergentes.Add("moeda");
+    if (existente.OcorridoEm != novo.OcorridoEm) divergentes.Add("ocorridoEm");
+    return divergentes;
 }
 
 // Se WEBHOOK_SECRET estiver definido, exige o header X-Webhook-Secret.
