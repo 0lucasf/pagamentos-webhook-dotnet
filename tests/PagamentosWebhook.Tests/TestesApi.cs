@@ -171,14 +171,19 @@ public class TestesApiComSegredo
     }
 
     [Fact]
-    public async Task ComSegredoCorretoAceita()
+    public async Task ConsultaComSegredoCorretoAceita()
     {
         using var fabrica = FabricaComSegredo();
         var cliente = fabrica.CreateClient();
         cliente.DefaultRequestHeaders.Add("X-Webhook-Secret", "segredo-de-teste");
 
-        var resposta = await cliente.PostAsJsonAsync("/webhooks/pagamentos", Payload(), TestContext.Current.CancellationToken);
+        // A consulta (GET) segue autenticada pelo header de segredo;
+        // o POST exige assinatura HMAC (ver TestesAssinatura). Evento
+        // inexistente com segredo certo responde 404, não 401.
+        var resposta = await cliente.GetAsync(
+            "/webhooks/pagamentos/evt_segredo_1",
+            TestContext.Current.CancellationToken);
 
-        Assert.Equal(HttpStatusCode.Accepted, resposta.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, resposta.StatusCode);
     }
 }

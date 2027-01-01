@@ -98,33 +98,62 @@ Com `ASPNETCORE_ENVIRONMENT=Production`, a API **não sobe** sem:
   repositório em memória é só para desenvolvimento/testes e perde os
   eventos ao reiniciar), e
 - `WEBHOOK_SECRET` com pelo menos 16 caracteres. Com o segredo
-  definido, os endpoints de webhook exigem o header
-  `X-Webhook-Secret` com o mesmo valor (comparação em tempo
-  constante).
+  definido, o `POST` exige assinatura HMAC (abaixo) e a consulta
+  (`GET`) exige o header `X-Webhook-Secret` com o mesmo valor
+  (comparação em tempo constante).
 
 Fora de produção, rodar sem banco e/ou sem segredo é permitido para
 testar rápido, mas a API registra um aviso bem visível nos dois casos.
 
+## Autenticação do webhook (HMAC) e rate limit
+
+Com `WEBHOOK_SECRET` definido (obrigatório em produção), o `POST`
+exige assinatura HMAC-SHA256 no padrão dos provedores reais:
+
+- `X-Webhook-Timestamp`: instante do envio, em segundos Unix;
+- `X-Webhook-Signature`: `sha256=<hex>`, o HMAC (chave =
+  `WEBHOOK_SECRET`) sobre `"{timestamp}.{corpo bruto}"`.
+
+Assinar o corpo bruto significa que alterar qualquer campo depois de
+assinar invalida a assinatura, e o segredo em si nunca trafega. A
+comparação é em tempo constante. O timestamp assinado limita o
+replay: requisição capturada e reenviada fora da janela de tolerância
+(5 minutos por padrão, `WEBHOOK_TOLERANCIA_SEGUNDOS`) é recusada com
+`401`, mesmo com a assinatura correta. Dentro da janela, o reenvio do
+mesmo evento é o retry legítimo do provedor: a idempotência do
+`eventoId` responde `duplicado: true` sem processar de novo.
+
+A consulta (`GET /webhooks/pagamentos/{eventoId}`) não tem corpo para
+assinar, então segue com o header `X-Webhook-Secret`.
+
+Os dois endpoints têm rate limit por IP: 120 requisições por minuto
+por padrão (`WEBHOOK_RATE_LIMIT_POR_MINUTO`), respondendo `429` com
+`Retry-After` ao passar. Atrás de proxy reverso, configure
+`ForwardedHeaders` para o limite contar o cliente real, não o proxy.
+
+Sem `WEBHOOK_SECRET` (só desenvolvimento/testes; produção é
+fail-fast), os endpoints ficam sem autenticação e a API registra um
+aviso bem visível na subida. O rate limit vale mesmo assim.
+
 ## Exemplo
 
 ```bash
+CORPO='{"eventoId":"evt_123","tipo":"pagamento.aprovado","pagamentoId":"pag_456","valorCentavos":25990,"moeda":"BRL","ocorridoEm":"2026-12-30T12:00:00Z"}'
+TS=$(date +%s)
+ASSINATURA=$(printf '%s.%s' "$TS" "$CORPO" \
+  | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | awk '{print $2}')
+
 curl -X POST http://localhost:5000/webhooks/pagamentos \
   -H 'Content-Type: application/json' \
-  -H 'X-Webhook-Secret: <seu-segredo>' \
-  -d '{
-    "eventoId": "evt_123",
-    "tipo": "pagamento.aprovado",
-    "pagamentoId": "pag_456",
-    "valorCentavos": 25990,
-    "moeda": "BRL",
-    "ocorridoEm": "2026-12-30T12:00:00Z"
-  }'
+  -H "X-Webhook-Timestamp: $TS" \
+  -H "X-Webhook-Signature: sha256=$ASSINATURA" \
+  -d "$CORPO"
 # 202 {"eventoId":"evt_123","duplicado":false,"status":"recebido"}
 
-# Reenviando o mesmo evento:
+# Reenviando o mesmo evento (com timestamp e assinatura novos):
 # 200 {"eventoId":"evt_123","duplicado":true,"status":"processado"}
 
-curl -H 'X-Webhook-Secret: <seu-segredo>' \
+curl -H "X-Webhook-Secret: $WEBHOOK_SECRET" \
   http://localhost:5000/webhooks/pagamentos/evt_123
 ```
 
@@ -144,9 +173,14 @@ TEST_POSTGRES_CONNECTION="Host=localhost;Port=5432;Database=pagamentos_test;User
   dotnet run --project tests/PagamentosWebhook.Tests
 ```
 
-48 testes: validação do payload, API inteira (aceite, idempotência,
+56 testes: validação do payload, API inteira (aceite, idempotência,
 `409` de payload divergente, replay do mesmo instante com outro fuso,
-`400`, `404`, segredo), processamento com sucesso/falha/backoff,
+`400`, `404`, segredo na consulta), assinatura HMAC (válida aceita,
+segredo errado/corpo alterado/sem headers recusados, segredo em
+header não substitui assinatura no POST, timestamp fora da janela
+recusado, replay dentro da janela como duplicado sem reprocessar,
+rate limit `429` com `Retry-After`), processamento com
+sucesso/falha/backoff,
 8 instâncias simultâneas conciliando uma vez só, locação válida não
 roubada por instância recém-subida, heartbeat em conciliação longa,
 fencing do dono antigo, interrupção liberando o evento, queda dura
@@ -160,8 +194,10 @@ tabela antiga sem as colunas de locação.
 
 ## Estrutura
 
-- `src/PagamentosWebhook.Api/Program.cs` — endpoints, fail-fast de
-  produção e a conciliação simulada (ledger de efeitos)
+- `src/PagamentosWebhook.Api/Program.cs` — endpoints, rate limit,
+  fail-fast de produção e a conciliação simulada (ledger de efeitos)
+- `src/PagamentosWebhook.Api/Assinatura.cs` — verificação da
+  assinatura HMAC sobre o corpo bruto + janela anti-replay
 - `src/PagamentosWebhook.Api/Validacao.cs` — regras do payload
 - `src/PagamentosWebhook.Api/Modelos.cs` — modelos e normalização de
   datas UTC/microssegundo
@@ -180,9 +216,21 @@ tabela antiga sem as colunas de locação.
   de idempotência, não existe exactly-once de efeito externo — o que
   existe é: evento nunca se perde, nunca é concluído por duas
   instâncias, e o efeito registrado é único por evento.
-- A autenticação é um segredo compartilhado em header, não a
-  assinatura HMAC que provedores reais usam. Para um provedor de
-  verdade, o passo seguinte é validar a assinatura do corpo bruto.
+- A autenticação do `POST` é assinatura HMAC com um único segredo
+  compartilhado: não há rotação com dois segredos simultâneos nem
+  assinatura assimétrica. Trocar o segredo exige combinar a troca com
+  quem envia. A consulta (`GET`) usa o segredo em header, que é mais
+  fraco que assinatura — ela só lê o estado do evento, mas trate o
+  segredo como credencial mesmo assim.
+- O anti-replay é janela de timestamp + idempotência do `eventoId`,
+  sem registro de nonces: dentro da janela de 5 minutos, o mesmo
+  pedido pode ser reenviado e recebe a resposta de duplicado (sem
+  reprocessar). É o comportamento esperado para retry de provedor,
+  mas não é uma prova de que cada requisição é única.
+- O rate limit é por IP e em memória, por instância: com várias
+  instâncias, o teto efetivo é o limite vezes o número de instâncias,
+  e atrás de proxy sem `ForwardedHeaders` todos os clientes dividem
+  o mesmo balde.
 - A varredura a cada 2 segundos põe um teto de latência na
   recuperação e nas novas tentativas (o caminho normal, enfileirado
   na chegada, não espera a varredura). Num volume muito maior, o

@@ -1,8 +1,16 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.RateLimiting;
 using PagamentosWebhook.Api;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Mesmas opções que o binding de JSON do ASP.NET Core usava
+// (camelCase, case-insensitive), agora aplicadas ao corpo bruto já
+// verificado pela assinatura HMAC.
+var opcoesJsonWeb = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 
 // Limite de tamanho do corpo: webhook é payload pequeno.
 builder.WebHost.ConfigureKestrel(opcoes =>
@@ -10,6 +18,44 @@ builder.WebHost.ConfigureKestrel(opcoes =>
 
 var connectionString = builder.Configuration.GetConnectionString("Pagamentos");
 var segredoWebhook = builder.Configuration["WEBHOOK_SECRET"];
+
+// Janela anti-replay da assinatura HMAC: requisição assinada há mais
+// que isto (ou do futuro além disto) é recusada. 5 minutos é a
+// tolerância usual dos provedores; ajustável por configuração.
+var toleranciaAssinatura = TimeSpan.FromSeconds(
+    ConfigInteira(builder.Configuration, "WEBHOOK_TOLERANCIA_SEGUNDOS", 300));
+
+// Rate limit por IP nos endpoints de webhook: teto de requisições por
+// minuto, para um cliente quebrado (ou um ataque) não martelar a API
+// nem encher a fila. 120/min é folgado para provedor legítimo (que
+// reenvia com backoff) e baixo o bastante para conter abuso.
+var limitePorMinuto = ConfigInteira(
+    builder.Configuration, "WEBHOOK_RATE_LIMIT_POR_MINUTO", 120);
+
+builder.Services.AddRateLimiter(opcoes =>
+{
+    opcoes.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    opcoes.OnRejected = (contexto, _) =>
+    {
+        if (contexto.Lease.TryGetMetadata(
+                MetadataName.RetryAfter, out var tentarEm))
+            contexto.HttpContext.Response.Headers.RetryAfter =
+                ((int)tentarEm.TotalSeconds).ToString();
+        return ValueTask.CompletedTask;
+    };
+    opcoes.AddPolicy("webhooks", contexto =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            // Sem IP (ex.: TestServer) todos caem na mesma partição.
+            // Atrás de proxy reverso, configure ForwardedHeaders para
+            // o limite ser por cliente real, não por proxy.
+            contexto.Connection.RemoteIpAddress?.ToString() ?? "sem-ip",
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = limitePorMinuto,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0,
+            }));
+});
 
 // Produção segura é fail-fast: sem banco (persistência durável) ou
 // sem segredo forte, a API não sobe — em vez de subir aceitando
@@ -91,17 +137,49 @@ if (string.IsNullOrEmpty(segredoWebhook))
         "WEBHOOK_SECRET não definido: os endpoints de webhook estão " +
         "sem autenticação. Em produção isso é proibido (fail-fast).");
 
+app.UseRateLimiter();
+
 app.MapGet("/saude", () => Results.Ok(new { status = "ok" }));
 
 app.MapPost("/webhooks/pagamentos", async (
     HttpRequest requisicao,
-    WebhookPagamento payload,
     IRepositorioEventos repositorio,
     FilaEventos fila,
     CancellationToken ct) =>
 {
-    if (!SegredoValido(requisicao, segredoWebhook))
+    // O corpo é lido bruto porque a assinatura HMAC é sobre os bytes
+    // exatos recebidos; desserializar e re-serializar mudaria os bytes
+    // e quebraria a verificação (e abriria brecha para payload
+    // alterado passar como se fosse o assinado).
+    using var memoria = new MemoryStream();
+    await requisicao.Body.CopyToAsync(memoria, ct);
+    var corpoBruto = memoria.ToArray();
+
+    if (!string.IsNullOrEmpty(segredoWebhook) &&
+        !AssinaturaWebhook.Valida(
+            segredoWebhook,
+            requisicao.Headers["X-Webhook-Timestamp"].ToString(),
+            requisicao.Headers["X-Webhook-Signature"].ToString(),
+            corpoBruto,
+            DateTimeOffset.UtcNow,
+            toleranciaAssinatura))
         return Results.Unauthorized();
+
+    WebhookPagamento? payload;
+    try
+    {
+        payload = JsonSerializer.Deserialize<WebhookPagamento>(
+            corpoBruto, opcoesJsonWeb);
+    }
+    catch (JsonException)
+    {
+        payload = null;
+    }
+    if (payload is null)
+        return Results.BadRequest(new
+        {
+            erros = new[] { "Corpo da requisição não é um JSON válido." },
+        });
 
     var erros = Validacao.Validar(payload);
     if (erros.Count > 0)
@@ -161,7 +239,7 @@ app.MapPost("/webhooks/pagamentos", async (
     return Results.Accepted(
         $"/webhooks/pagamentos/{evento.EventoId}",
         new { eventoId = evento.EventoId, duplicado = false, status = evento.Status });
-});
+}).RequireRateLimiting("webhooks");
 
 app.MapGet("/webhooks/pagamentos/{eventoId}", async (
     HttpRequest requisicao,
@@ -174,7 +252,7 @@ app.MapGet("/webhooks/pagamentos/{eventoId}", async (
 
     var evento = await repositorio.ObterAsync(eventoId, ct);
     return evento is null ? Results.NotFound() : Results.Ok(evento);
-});
+}).RequireRateLimiting("webhooks");
 
 app.Run();
 
@@ -192,8 +270,11 @@ static List<string> CamposDivergentes(EventoPagamento existente, EventoPagamento
     return divergentes;
 }
 
-// Se WEBHOOK_SECRET estiver definido, exige o header X-Webhook-Secret
-// (em produção ele é obrigatório — ver fail-fast na subida).
+// Consulta (GET) não tem corpo para assinar: se WEBHOOK_SECRET
+// estiver definido, exige o header X-Webhook-Secret (em produção ele
+// é obrigatório — ver fail-fast na subida). O POST usa assinatura
+// HMAC sobre o corpo bruto (ver AssinaturaWebhook), que é mais forte:
+// o segredo em si nunca trafega e o payload não pode ser alterado.
 // Comparação em tempo constante para não vazar o segredo por timing.
 static bool SegredoValido(HttpRequest requisicao, string? esperado)
 {
@@ -205,6 +286,13 @@ static bool SegredoValido(HttpRequest requisicao, string? esperado)
         Encoding.UTF8.GetBytes(recebido),
         Encoding.UTF8.GetBytes(esperado));
 }
+
+// Configuração inteira positiva com padrão seguro: valor ausente,
+// inválido ou <= 0 cai no padrão em vez de desligar a proteção.
+static int ConfigInteira(IConfiguration configuracao, string chave, int padrao) =>
+    int.TryParse(configuracao[chave], out var valor) && valor > 0
+        ? valor
+        : padrao;
 
 // Permite os testes de integração subirem a API com WebApplicationFactory.
 public partial class Program;
